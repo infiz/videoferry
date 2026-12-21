@@ -13,11 +13,11 @@ if ! command -v brew >/dev/null 2>&1; then
     exit 1
 fi
 
-ffmpeg_version="9.0.2"
+ffmpeg_version="9.1"
 source_url="https://ffmpeg.org/releases/ffmpeg-$ffmpeg_version.tar.xz"
-source_sha256="8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
+source_sha256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
 build_root="${VIDEOFERRY_FFMPEG_BUILD_ROOT:-$workspace_root/.local/ffmpeg/macos-aarch64-build}"
-ffmpeg_dir="${FFMPEG_DIR:-$workspace_root/.local/ffmpeg/macos-aarch64}"
+ffmpeg_dir="${FFMPEG_DIR:-$workspace_root/.local/ffmpeg/ffmpeg-$ffmpeg_version-macos-aarch64}"
 allowed_root="$workspace_root/.local/ffmpeg"
 
 resolve_safe_target() {

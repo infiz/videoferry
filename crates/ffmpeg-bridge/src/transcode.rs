@@ -10,7 +10,8 @@ use videoferry_core::{
 };
 
 use crate::chapters::copy_chapters;
-use crate::mux::{normalize_copied_audio_channel_layout, write_interleaved};
+use crate::mux::{CopiedAudioTimestamps, normalize_copied_audio_channel_layout, write_interleaved};
+use crate::orientation::Orientation;
 use crate::progress::{ProgressMetadata, ProgressPhase, phase_progress};
 use crate::remux::PartialOutput;
 use crate::stabilize::{self, StabilizationPlan};
@@ -85,7 +86,35 @@ impl PreviewRenderer {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VideoInputFormat {
+    width: u32,
+    height: u32,
+    pixel: ffmpeg::format::Pixel,
+}
+
+impl VideoInputFormat {
+    fn validate(self, frame: &ffmpeg::frame::Video) -> Result<(), EngineError> {
+        if frame.width() != self.width
+            || frame.height() != self.height
+            || frame.format() != self.pixel
+        {
+            return Err(EngineError::Unsupported(format!(
+                "video format changed during conversion: expected {}x{} {:?}, received {}x{} {:?}",
+                self.width,
+                self.height,
+                self.pixel,
+                frame.width(),
+                frame.height(),
+                frame.format(),
+            )));
+        }
+        Ok(())
+    }
+}
+
 struct VideoTranscoder {
+    input_format: VideoInputFormat,
     decoder: ffmpeg::decoder::Video,
     encoder: ffmpeg::encoder::Video,
     filter: ffmpeg::filter::Graph,
@@ -95,6 +124,8 @@ struct VideoTranscoder {
     progress: ProgressMetadata,
     output_index: usize,
     frames: u64,
+    damaged_video_packets: u64,
+    last_source_pts: Option<i64>,
     last_progress: Option<Duration>,
     last_preview: Option<Instant>,
     preview_renderer: Option<PreviewRenderer>,
@@ -150,6 +181,7 @@ pub(super) fn write_video_transcode(
         .map(|stream| stream.time_base())
         .collect::<Vec<_>>();
 
+    let mut audio_timestamps = vec![CopiedAudioTimestamps::default(); output_time_bases.len()];
     for (stream, mut packet) in input.packets() {
         if control.checkpoint() != ControlDecision::Continue {
             return Err(EngineError::Cancelled);
@@ -159,11 +191,13 @@ pub(super) fn write_video_transcode(
             continue;
         };
         if Some(input_index) == plan.video_input_index {
-            setup
-                .transcoder
-                .decoder
-                .send_packet(&packet)
-                .map_err(|error| ffmpeg_failure_at("sending a video packet", error))?;
+            if let Err(error) = setup.transcoder.decoder.send_packet(&packet) {
+                if error == ffmpeg::Error::InvalidData {
+                    setup.transcoder.report_damaged_video(emit);
+                } else {
+                    return Err(ffmpeg_failure_at("sending a video packet", error));
+                }
+            }
             setup.transcoder.drain_frames(
                 &mut output,
                 output_time_bases[output_index],
@@ -186,10 +220,14 @@ pub(super) fn write_video_transcode(
             );
             packet.set_position(-1);
             packet.set_stream(output_index);
+            if stream.parameters().medium() == ffmpeg::media::Type::Audio {
+                audio_timestamps[output_index].normalize(&mut packet);
+            }
             write_interleaved(&mut packet, &mut output)?;
         }
     }
 
+    let video_time_base = output_time_bases[setup.transcoder.output_index];
     setup
         .transcoder
         .decoder
@@ -197,25 +235,28 @@ pub(super) fn write_video_transcode(
         .map_err(|error| ffmpeg_failure_at("finishing the video decoder", error))?;
     setup.transcoder.drain_frames(
         &mut output,
-        output_time_bases[setup.transcoder.output_index],
+        video_time_base,
         spec.progress.total,
         partial.path(),
         control,
         emit,
     )?;
-    setup.transcoder.finish_filter(
-        &mut output,
-        output_time_bases[setup.transcoder.output_index],
-    )?;
+    setup
+        .transcoder
+        .finish_filter(&mut output, video_time_base, control, emit)?;
+    if setup.transcoder.frames == 0 {
+        return Err(EngineError::Failed(
+            "no video frames could be decoded and encoded".to_owned(),
+        ));
+    }
     setup
         .transcoder
         .encoder
         .send_eof()
         .map_err(|error| ffmpeg_failure_at("finishing the video encoder", error))?;
-    setup.transcoder.drain_packets(
-        &mut output,
-        output_time_bases[setup.transcoder.output_index],
-    )?;
+    setup
+        .transcoder
+        .drain_packets(&mut output, video_time_base)?;
     output.write_trailer().map_err(ffmpeg_failure)?;
     drop(output);
     Ok(partial)
@@ -349,6 +390,10 @@ fn add_copy_stream(
 }
 
 impl VideoTranscoder {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "decoder, filter, encoder, and recovery state are initialized together"
+    )]
     fn new(
         input: &ffmpeg::Stream<'_>,
         output: &mut ffmpeg::format::context::Output,
@@ -390,8 +435,8 @@ impl VideoTranscoder {
             &mut encoder,
             encoder_cpu_thread_limit(settings.encoder, cpu_thread_limit),
         );
-        let width = (decoder.width() + 1) & !1;
-        let height = (decoder.height() + 1) & !1;
+        let orientation = Orientation::from_stream(input);
+        let (width, height) = orientation.dimensions(decoder.width(), decoder.height());
         let stream_frame_rate = input.rate();
         let nominal_frame_rate =
             nominal_frame_rate(target_frame_rate, decoder.frame_rate(), stream_frame_rate);
@@ -399,9 +444,16 @@ impl VideoTranscoder {
             || input.time_base(),
             |rate| ffmpeg::Rational(rate.denominator(), rate.numerator()),
         );
-        encoder.set_width(width);
-        encoder.set_height(height);
-        encoder.set_aspect_ratio(decoder.aspect_ratio());
+        encoder.set_width((width + 1) & !1);
+        encoder.set_height((height + 1) & !1);
+        let aspect = decoder.aspect_ratio();
+        encoder.set_aspect_ratio(
+            if orientation.swaps_axes() && aspect.numerator() > 0 && aspect.denominator() > 0 {
+                aspect.invert()
+            } else {
+                aspect
+            },
+        );
         encoder.set_format(output_format);
         encoder.set_time_base(encoder_time_base);
         encoder.set_frame_rate(nominal_frame_rate);
@@ -438,8 +490,14 @@ impl VideoTranscoder {
             output_format,
             settings,
             stabilization.map(StabilizationPlan::filter),
+            orientation,
         )?;
         Ok(Self {
+            input_format: VideoInputFormat {
+                width: decoder.width(),
+                height: decoder.height(),
+                pixel: decoder.format(),
+            },
             decoder,
             encoder,
             filter,
@@ -449,6 +507,8 @@ impl VideoTranscoder {
             progress,
             output_index,
             frames: 0,
+            damaged_video_packets: 0,
+            last_source_pts: None,
             last_progress: None,
             last_preview: None,
             preview_renderer: None,
@@ -472,9 +532,12 @@ impl VideoTranscoder {
         loop {
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
+                    // The filter graph and encoder are configured once. FFmpeg's
+                    // buffer source permits changed dimensions, but downstream
+                    // filters can still copy using the original allocation size.
+                    self.input_format.validate(&decoded)?;
                     let timestamp = decoded.timestamp();
                     decoded.set_pts(timestamp);
-                    self.emit_preview(&decoded, control, emit);
                     self.filter
                         .get("in")
                         .ok_or_else(|| {
@@ -485,14 +548,28 @@ impl VideoTranscoder {
                         .map_err(|error| {
                             ffmpeg_failure_at("sending a decoded video frame to the filter", error)
                         })?;
-                    self.drain_filtered(output, output_time_base)?;
+                    self.drain_filtered(output, output_time_base, control, emit)?;
                     self.emit_progress(timestamp, total, partial_path, emit);
                 }
                 Err(error) if is_again_or_eof(error) => break,
+                Err(ffmpeg::Error::InvalidData) => {
+                    self.report_damaged_video(emit);
+                    // Request more input rather than retrying a rejected frame forever.
+                    break;
+                }
                 Err(error) => return Err(ffmpeg_failure(error)),
             }
         }
         Ok(())
+    }
+
+    fn report_damaged_video(&mut self, emit: &mut dyn FnMut(ConversionEvent)) {
+        self.damaged_video_packets += 1;
+        if self.damaged_video_packets == 1 {
+            emit(ConversionEvent::Warning(
+                "Damaged video data encountered; continuing with recoverable frames. The output may contain glitches or gaps.".to_owned(),
+            ));
+        }
     }
 
     fn emit_preview(
@@ -518,6 +595,8 @@ impl VideoTranscoder {
         &mut self,
         output: &mut ffmpeg::format::context::Output,
         output_time_base: ffmpeg::Rational,
+        control: &ConversionControl,
+        emit: &mut dyn FnMut(ConversionEvent),
     ) -> Result<(), EngineError> {
         self.filter
             .get("in")
@@ -525,13 +604,15 @@ impl VideoTranscoder {
             .source()
             .flush()
             .map_err(|error| ffmpeg_failure_at("finishing the video filter", error))?;
-        self.drain_filtered(output, output_time_base)
+        self.drain_filtered(output, output_time_base, control, emit)
     }
 
     fn drain_filtered(
         &mut self,
         output: &mut ffmpeg::format::context::Output,
         output_time_base: ffmpeg::Rational,
+        control: &ConversionControl,
+        emit: &mut dyn FnMut(ConversionEvent),
     ) -> Result<(), EngineError> {
         let mut converted = ffmpeg::frame::Video::empty();
         loop {
@@ -543,6 +624,10 @@ impl VideoTranscoder {
                 .frame(&mut converted);
             match result {
                 Ok(()) => {
+                    // The filter has applied the stream transform to the pixels.
+                    // Do not let an encoder signal it a second time.
+                    converted.remove_side_data(ffmpeg::util::frame::side_data::Type::DisplayMatrix);
+                    self.emit_preview(&converted, control, emit);
                     converted.set_kind(ffmpeg::picture::Type::None);
                     let timestamp = converted.timestamp();
                     self.send_converted_frames(
@@ -588,13 +673,19 @@ impl VideoTranscoder {
         output_time_base: ffmpeg::Rational,
     ) -> Result<(), EngineError> {
         if self.target_frame_rate.is_none() {
-            converted.set_pts(source_timestamp.map(|timestamp| {
+            let pts = source_timestamp.map(|timestamp| {
                 timestamp.rescale_with(
                     self.input_time_base,
                     self.encoder_time_base,
                     ffmpeg::Rounding::NearInfinity,
                 )
-            }));
+            });
+            // Damaged streams can yield duplicate or backwards timestamps after
+            // recovery. Drop those frames while retaining gaps and audio timing.
+            if !accept_source_pts(&mut self.last_source_pts, pts) {
+                return Ok(());
+            }
+            converted.set_pts(pts);
             return self.send_frame_and_drain(converted, output, output_time_base);
         }
 
@@ -747,6 +838,7 @@ fn video_filter(
     output_format: ffmpeg::format::Pixel,
     settings: &QueueSettings,
     stabilization_filter: Option<&str>,
+    orientation: Orientation,
 ) -> Result<ffmpeg::filter::Graph, EngineError> {
     let mut filter = ffmpeg::filter::Graph::new();
     let aspect_ratio = decoder.aspect_ratio();
@@ -785,7 +877,13 @@ fn video_filter(
         .descriptor()
         .ok_or_else(|| EngineError::Unsupported("unknown output pixel format".to_owned()))?
         .name();
-    let chain = video_filter_chain(output_format_name, settings, stabilization_filter)?;
+    let chain = video_filter_chain(
+        output_format_name,
+        settings,
+        stabilization_filter,
+        (decoder.width(), decoder.height()),
+        orientation,
+    )?;
     filter
         .output("in", 0)
         .map_err(ffmpeg_failure)?
@@ -850,6 +948,8 @@ fn video_filter_chain(
     output_format_name: &str,
     settings: &QueueSettings,
     stabilization_filter: Option<&str>,
+    dimensions: (u32, u32),
+    orientation: Orientation,
 ) -> Result<String, EngineError> {
     let mut filters = Vec::new();
     if let Some(stabilization_filter) = stabilization_filter {
@@ -865,8 +965,16 @@ fn video_filter_chain(
         filters.push(format!("lut3d='{}'", ffmpeg_filter_path(path)));
         filters.push("eq=brightness=-0.02:saturation=0.90".to_owned());
     }
-    filters.push(format!("format=pix_fmts={output_format_name}"));
-    filters.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".to_owned());
+    // Stabilization was measured in the decoder's original coordinate system.
+    filters.push(format!(
+        "{}format=pix_fmts={output_format_name}",
+        orientation.filter_prefix()
+    ));
+    // Even-sized frames already satisfy the encoder's alignment. Avoid the
+    // pad filter's native frame-copy path entirely for these videos.
+    if !dimensions.0.is_multiple_of(2) || !dimensions.1.is_multiple_of(2) {
+        filters.push("pad=ceil(iw/2)*2:ceil(ih/2)*2".to_owned());
+    }
     Ok(filters.join(","))
 }
 
@@ -941,6 +1049,16 @@ fn ffmpeg_failure(error: ffmpeg::Error) -> EngineError {
     EngineError::Failed(error.to_string())
 }
 
+fn accept_source_pts(last: &mut Option<i64>, pts: Option<i64>) -> bool {
+    if let Some(pts) = pts {
+        if last.is_some_and(|previous| pts <= previous) {
+            return false;
+        }
+        *last = Some(pts);
+    }
+    true
+}
+
 fn ffmpeg_failure_at(operation: &str, error: ffmpeg::Error) -> EngineError {
     EngineError::Failed(format!("{operation}: {error}"))
 }
@@ -971,6 +1089,20 @@ mod tests {
         effective_color_range, encoder_cpu_thread_limit, ffmpeg_filter_path, fitted_dimensions,
         needs_hvc1_tag, nominal_frame_rate, preview_is_due, video_filter_chain,
     };
+    use crate::orientation::Orientation;
+
+    #[test]
+    fn recovered_frames_reject_duplicate_and_backwards_pts_but_keep_gaps() {
+        let mut last = None;
+        assert!(super::accept_source_pts(&mut last, Some(-2)));
+        assert!(super::accept_source_pts(&mut last, Some(0)));
+        assert!(!super::accept_source_pts(&mut last, Some(0)));
+        assert!(!super::accept_source_pts(&mut last, Some(-1)));
+        assert!(super::accept_source_pts(&mut last, None));
+        assert_eq!(last, Some(0));
+        assert!(super::accept_source_pts(&mut last, Some(120)));
+        assert_eq!(last, Some(120));
+    }
 
     #[test]
     fn escapes_windows_paths_for_filter_graphs() {
@@ -988,10 +1120,98 @@ mod tests {
                 "yuv420p",
                 &settings,
                 Some("vidstabtransform=input='transform.trf'"),
+                (641, 359),
+                Orientation::RotateCounterClockwise,
             )
             .unwrap(),
-            "vidstabtransform=input='transform.trf',format=pix_fmts=yuv420p,pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            "vidstabtransform=input='transform.trf',transpose=cclock,format=pix_fmts=yuv420p,pad=ceil(iw/2)*2:ceil(ih/2)*2"
         );
+    }
+
+    #[test]
+    fn changed_decoded_format_is_rejected_before_native_filters() {
+        use ffmpeg_next::{format::Pixel, frame::Video};
+        let expected = super::VideoInputFormat {
+            width: 1920,
+            height: 1080,
+            pixel: Pixel::YUV420P,
+        };
+        let mut frame = Video::empty();
+        frame.set_width(1920);
+        frame.set_height(1080);
+        frame.set_format(Pixel::YUV420P);
+        assert!(expected.validate(&frame).is_ok());
+        frame.set_width(3840);
+        frame.set_height(2160);
+        let error = expected.validate(&frame).unwrap_err().to_string();
+        assert!(error.contains("1920x1080"));
+        assert!(error.contains("3840x2160"));
+        frame.set_width(1920);
+        frame.set_height(1080);
+        frame.set_format(Pixel::YUV420P10LE);
+        assert!(expected.validate(&frame).is_err());
+    }
+
+    #[test]
+    fn native_filter_handles_repeated_4k_frames_and_pads_odd_frames() {
+        use ffmpeg_next::{filter, format::Pixel, frame::Video};
+        ffmpeg_next::init().unwrap();
+        for (width, height, pixel, name, repetitions) in [
+            (3840, 2160, Pixel::YUV420P, "yuv420p", 32),
+            (3840, 2160, Pixel::YUV420P10LE, "yuv420p10le", 32),
+            (641, 359, Pixel::YUV420P, "yuv420p", 2),
+        ] {
+            let chain = video_filter_chain(
+                name,
+                &QueueSettings::default(),
+                None,
+                (width, height),
+                Orientation::Normal,
+            )
+            .unwrap();
+            assert_eq!(
+                chain.contains("pad="),
+                !width.is_multiple_of(2) || !height.is_multiple_of(2)
+            );
+            let mut graph = filter::Graph::new();
+            graph
+                .add(
+                    &filter::find("buffer").unwrap(),
+                    "in",
+                    &format!(
+                        "video_size={width}x{height}:pix_fmt={}:time_base=1/25:pixel_aspect=1/1",
+                        ffmpeg_next::ffi::AVPixelFormat::from(pixel) as i32,
+                    ),
+                )
+                .unwrap();
+            graph
+                .add(&filter::find("buffersink").unwrap(), "out", "")
+                .unwrap();
+            graph
+                .output("in", 0)
+                .unwrap()
+                .input("out", 0)
+                .unwrap()
+                .parse(&chain)
+                .unwrap();
+            graph.validate().unwrap();
+            for pts in 0..repetitions {
+                let mut frame = Video::new(pixel, width, height);
+                for plane in 0..frame.planes() {
+                    frame.data_mut(plane).fill(64);
+                }
+                frame.set_pts(Some(pts));
+                graph.get("in").unwrap().source().add(&frame).unwrap();
+                let mut result = Video::empty();
+                graph.get("out").unwrap().sink().frame(&mut result).unwrap();
+                assert_eq!(
+                    (result.width(), result.height()),
+                    ((width + 1) & !1, (height + 1) & !1)
+                );
+                assert_eq!(result.pts(), Some(pts));
+                assert_eq!(result.data(0)[0], 64);
+            }
+        }
     }
 
     #[test]

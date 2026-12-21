@@ -870,7 +870,7 @@ component TaskCard inherits Rectangle {
             if task.can-retry: SoftButton {
                 text: "Retry task";
                 accessible-name: "Retry task";
-                enabled: !task.active && !root.queue-running;
+                enabled: !task.active;
                 height: 34px;
                 min-width: 106px;
                 clicked => { root.retry(item-index); }

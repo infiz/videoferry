@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($ReferencePythonProject)) {
     $ReferencePythonProject = Join-Path $rustRoot '..\homelab\projects\media-toolkits'
 }
 $referencePythonRoot = (Resolve-Path -LiteralPath $ReferencePythonProject).Path
-$ffmpegRoot = (Resolve-Path (Join-Path $rustRoot '.local\ffmpeg\ffmpeg-9.0.2-full_build-shared')).Path
+$ffmpegRoot = (Resolve-Path (Join-Path $rustRoot '.local\ffmpeg\ffmpeg-9.1-full_build-shared')).Path
 $ffmpeg = Join-Path $ffmpegRoot 'bin\ffmpeg.exe'
 $ffprobe = Join-Path $ffmpegRoot 'bin\ffprobe.exe'
 $runsRoot = Join-Path $rustRoot '.local\parity-runs'
@@ -162,7 +162,7 @@ function Test-NvencEncoder {
 }
 
 function Compare-Probes {
-    param([string]$CaseName, $PythonProbe, $RustProbe)
+    param([string]$CaseName, $PythonProbe, $RustProbe, [switch]$CompareAudioToSource)
     $pythonStreams = @($PythonProbe.streams)
     $rustStreams = @($RustProbe.streams)
     Assert-Equal $rustStreams.Count $pythonStreams.Count "$CaseName stream count"
@@ -190,8 +190,7 @@ function Compare-Probes {
         $pythonStream = $pythonStreams[$index]
         $rustStream = $rustStreams[$index]
         Assert-Equal $rustStream.codec_type $pythonStream.codec_type "$CaseName stream $index type"
-        $knownStabilizeDtsSafetyDifference = $CaseName -like 'stabilize*' -and $pythonStream.codec_name -eq 'dts' -and $rustStream.codec_name -eq 'ac3'
-        if (-not $knownStabilizeDtsSafetyDifference) {
+        if ($pythonStream.codec_type -ne 'audio' -or -not $CompareAudioToSource) {
             Assert-Equal $rustStream.codec_name $pythonStream.codec_name "$CaseName stream $index codec"
         }
         Assert-Equal $rustStream.disposition.default $pythonStream.disposition.default "$CaseName stream $index default disposition"
@@ -538,17 +537,23 @@ try {
             Assert-Condition ($secondPassMediaTime -lt $fullMediaTime / 4) "$($case.Name) second-pass media Time did not restart locally while overall progress crossed 50%"
         }
         $rustProbe = Get-Probe $rustOutput
+        $audioCodecs = @($rustProbe.streams) | Where-Object { $_.codec_type -eq 'audio' } | ForEach-Object { $_.codec_name }
+        $copySourceAudio = $case.Mode -ne 'slideshow'
+        if ($copySourceAudio) {
+            $sourceAudioCodecs = @((Get-Probe $caseSource).streams) |
+                Where-Object { $_.codec_type -eq 'audio' } | ForEach-Object { $_.codec_name }
+            Assert-Equal ($audioCodecs -join ',') ($sourceAudioCodecs -join ',') "$($case.Name) source audio codecs"
+        }
         if ($case.PythonFailure) {
             $expectedCodec = @{ x264 = 'h264'; svtav1 = 'av1' }[$case.Encoder]
             $rustVideo = @($rustProbe.streams) | Where-Object { $_.codec_type -eq 'video' } | Select-Object -First 1
             Assert-Equal $rustVideo.codec_name $expectedCodec "$($case.Name) repaired Rust codec"
         } else {
             $pythonProbe = Get-Probe $pythonOutput
-            Compare-Probes $case.Name $pythonProbe $rustProbe
+            Compare-Probes $case.Name $pythonProbe $rustProbe -CompareAudioToSource:$copySourceAudio
         }
 
         $video = @($rustProbe.streams) | Where-Object { $_.codec_type -eq 'video' } | Select-Object -First 1
-        $audioCodecs = @($rustProbe.streams) | Where-Object { $_.codec_type -eq 'audio' } | ForEach-Object { $_.codec_name }
         $results += [pscustomobject]@{
             Case = $case.Name
             Video = $video.codec_name
@@ -578,6 +583,22 @@ try {
     $sharedLog = [IO.File]::ReadAllText((Join-Path $runRoot 'resolved-output.log'))
     Assert-Condition ($sharedLog -match 'total_frames: Some\(12\)') 'Shared-lowest progress did not report the resolved total frame count'
     Assert-Condition ($sharedLog -match 'target_fps: Some\(12\.0\)') 'Shared-lowest progress did not report the resolved 12 FPS target'
+
+    # Camera MP4s can store landscape pixels with a portrait track matrix.
+    # Compare decoded pixels with autorotation disabled on the converted file.
+    $portraitSource = Join-Path $runRoot 'portrait-source.mp4'
+    $portraitOutput = Join-Path $runRoot 'portrait-output.mp4'
+    & $ffmpeg -hide_banner -loglevel error -display_rotation:v:0 90 -i $sharedSource -c copy $portraitSource
+    Assert-Condition ($LASTEXITCODE -eq 0) 'Unable to create the portrait camera fixture'
+    Invoke-RustConversion 'camera' 'x265' $portraitSource $portraitOutput
+    $portraitVideo = (Get-Probe $portraitOutput).streams[0]
+    Assert-Equal $portraitVideo.width 64 'Portrait encoded width'
+    Assert-Equal $portraitVideo.height 96 'Portrait encoded height'
+    $rotation = & $ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1:nk=1 $portraitOutput
+    Assert-Condition ($LASTEXITCODE -eq 0 -and [int]$rotation -eq 0) 'Converted pixels must not be rotated twice'
+    $similarity = & $ffmpeg -hide_banner -i $portraitSource -noautorotate -i $portraitOutput `
+        -lavfi 'ssim' -f null - 2>&1 | Out-String
+    Assert-Condition ($LASTEXITCODE -eq 0 -and $similarity -match 'All:(0\.9[0-9]+|1\.0+)') 'Portrait pixels differ from source playback'
 
     $sparseSubtitleOutput = Join-Path $runRoot 'rust-sparse-subtitle.mkv'
     Invoke-RustConversion 'tv' 'x265' $sparseSubtitleSource $sparseSubtitleOutput

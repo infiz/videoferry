@@ -1,6 +1,30 @@
 use ffmpeg_next as ffmpeg;
 use videoferry_core::EngineError;
 
+/// Tracks copied audio in output time-base units. Repair only the offending
+/// packet, preserving its PTS/DTS offset without shifting the rest of the track.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CopiedAudioTimestamps {
+    last_dts: Option<i64>,
+}
+
+impl CopiedAudioTimestamps {
+    pub(super) fn normalize(&mut self, packet: &mut ffmpeg::Packet) {
+        let Some(dts) = packet.dts() else {
+            return;
+        };
+        let corrected = self
+            .last_dts
+            .map_or(dts, |last| dts.max(last.saturating_add(1)));
+        if corrected != dts {
+            let offset = corrected.saturating_sub(dts);
+            packet.set_dts(Some(corrected));
+            packet.set_pts(packet.pts().map(|pts| pts.saturating_add(offset)));
+        }
+        self.last_dts = Some(corrected);
+    }
+}
+
 #[cfg(feature = "test-fault-injection")]
 use std::sync::OnceLock;
 #[cfg(feature = "test-fault-injection")]
@@ -46,6 +70,53 @@ pub(super) fn normalize_copied_audio_channel_layout(stream: &mut ffmpeg::StreamM
                 parameters.ch_layout.nb_channels,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::CopiedAudioTimestamps;
+    use ffmpeg_next as ffmpeg;
+
+    #[test]
+    fn repairs_backward_audio_without_shifting_later_packets() {
+        let mut timestamps = CopiedAudioTimestamps::default();
+        for (input, expected) in [
+            (1_006_336, 1_006_336),
+            (1_006_334, 1_006_337),
+            (1_006_368, 1_006_368),
+        ] {
+            let mut packet = ffmpeg::Packet::empty();
+            packet.set_dts(Some(input));
+            packet.set_pts(Some(input + 5));
+            packet.set_duration(32);
+            timestamps.normalize(&mut packet);
+            assert_eq!(packet.dts(), Some(expected));
+            assert_eq!(packet.pts(), Some(expected + 5));
+            assert_eq!(packet.duration(), 32);
+        }
+    }
+
+    #[test]
+    fn handles_duplicate_negative_and_missing_audio_timestamps() {
+        let mut timestamps = CopiedAudioTimestamps::default();
+        for (input, expected) in [
+            (Some(-5), Some(-5)),
+            (None, None),
+            (Some(-5), Some(-4)),
+            (Some(0), Some(0)),
+        ] {
+            let mut packet = ffmpeg::Packet::empty();
+            packet.set_dts(input);
+            timestamps.normalize(&mut packet);
+            assert_eq!(packet.dts(), expected);
+            assert_eq!(packet.pts(), None);
+        }
+        let mut other_track = CopiedAudioTimestamps::default();
+        let mut packet = ffmpeg::Packet::empty();
+        packet.set_dts(Some(-10));
+        other_track.normalize(&mut packet);
+        assert_eq!(packet.dts(), Some(-10));
     }
 }
 

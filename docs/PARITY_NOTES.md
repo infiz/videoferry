@@ -71,10 +71,9 @@ this cross-implementation test.
   drive-letter path to the filter graph. The gate therefore exercises Python's
   documented `deshake` fallback, while Rust exercises native two-pass `vidstab`
   with an escaped transform path.
-- Python stabilization preserves the input suffix but internally declares its
-  target as MP4. With an MKV target this causes Python to copy DTS. Rust applies
-  the compatibility rule to the actual output container and converts that DTS
-  track to AC-3. This deliberately keeps the safer global MKV rule.
+- VideoFerry copies valid source audio, including DTS. The parity gate checks
+  copied codecs against the source because some Python presets encode DTS as
+  AC-3. Slideshow audio codecs are compared with the Python output.
 - Python's sanitized explicit stream map selects video, valid audio, and valid
   subtitles but not attachments. Rust preserves Matroska attachments (including
   filename and MIME metadata) and verifies that behavior end to end because it

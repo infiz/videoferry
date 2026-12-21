@@ -202,7 +202,7 @@ impl StateStore {
     }
 
     #[cfg(test)]
-    fn at(root: PathBuf) -> Self {
+    pub(super) fn at(root: PathBuf) -> Self {
         Self {
             root,
             legacy_root: None,

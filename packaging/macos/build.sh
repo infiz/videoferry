@@ -48,7 +48,7 @@ if [[ "$actual_rust_version" != "rustc $expected_rust_version "* ]]; then
     exit 1
 fi
 
-ffmpeg_dir="${FFMPEG_DIR:-$workspace_root/.local/ffmpeg/macos-aarch64}"
+ffmpeg_dir="${FFMPEG_DIR:-$workspace_root/.local/ffmpeg/ffmpeg-9.1-macos-aarch64}"
 libclang_path="${LIBCLANG_PATH:-}"
 if [[ -z "$libclang_path" ]]; then
     developer_dir="$(xcode-select -p)"

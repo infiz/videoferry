@@ -3,7 +3,7 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 workspace_root="$(cd "$script_dir/.." && pwd)"
-default_ffmpeg_dir="$workspace_root/.local/ffmpeg/macos-aarch64"
+default_ffmpeg_dir="$workspace_root/.local/ffmpeg/ffmpeg-9.1-macos-aarch64"
 skip_ffmpeg_sdk_build=0
 
 usage() {

@@ -24,6 +24,8 @@ mod mux;
 #[cfg(feature = "native-ffmpeg")]
 mod native;
 #[cfg(feature = "native-ffmpeg")]
+mod orientation;
+#[cfg(feature = "native-ffmpeg")]
 mod progress;
 #[cfg(feature = "native-ffmpeg")]
 mod remux;

@@ -552,9 +552,19 @@ try {
     Start-Sleep -Milliseconds 200
     $elements = Get-AppElements $window
 
-    $waitingTask = Find-AppElementWithPrefix $elements $waitingUnicodeLabel 'ControlType.ListItem'
+    # Closing the preview updates layout and accessibility asynchronously.
+    # Re-read the task until its full accessible label has been published.
+    $waitingTask = $null
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+        $elements = Get-AppElements $window
+        $waitingTask = Find-AppElementWithPrefix $elements $waitingUnicodeLabel 'ControlType.ListItem'
+        if ($null -ne $waitingTask -and $waitingTask.Current.Name.Contains('draggable')) {
+            break
+        }
+        Start-Sleep -Milliseconds 125
+    }
     Assert-Condition ($null -ne $waitingTask) 'Pending task disappeared while another task was converting'
-    Assert-Condition ($waitingTask.Current.Name.Contains('draggable')) 'Pending task is not exposed as draggable'
+    Assert-Condition ($waitingTask.Current.Name.Contains('draggable')) "Pending task is not exposed as draggable: $($waitingTask.Current.Name)"
     Invoke-AppElement $waitingTask
     $moveUp = $null
     for ($attempt = 0; $attempt -lt 20; $attempt++) {

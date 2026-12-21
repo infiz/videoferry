@@ -274,9 +274,7 @@ fn wire_queue_callbacks(
     ui.on_retry_task(move |index| {
         if let Some(index) = valid_index(index) {
             let mut controller = retry_controller.borrow_mut();
-            controller.select_task(index);
-            controller.retry_selected();
-            controller.start_selected();
+            controller.retry_task(index);
         }
     });
 

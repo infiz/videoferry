@@ -12,6 +12,7 @@ use videoferry_core::{
     MediaInfo, MediaStream, StreamKind, StreamPlan, SubtitleStreamAction, build_stream_plan,
 };
 
+use crate::orientation::Orientation;
 use crate::progress::ProgressMetadata;
 use crate::{remux, slideshow, transcode};
 
@@ -35,19 +36,22 @@ const REQUIRED_FILTERS: &[&str] = &[
     "concat",
     "format",
     "fps",
+    "hflip",
     "lut3d",
     "pad",
     "scale",
     "setpts",
     "tpad",
+    "transpose",
+    "vflip",
     "xfade",
 ];
-const PINNED_FFMPEG_RELEASE: &str = "9.0.2";
+const PINNED_FFMPEG_RELEASE: &str = "9.1";
 const PINNED_LIBRARY_VERSIONS: &[(&str, u32, (u32, u32, u32))] = &[
-    ("libavformat", 63, (63, 1, 102)),
-    ("libavcodec", 63, (63, 1, 102)),
-    ("libavfilter", 12, (12, 1, 102)),
-    ("libavutil", 61, (61, 1, 102)),
+    ("libavformat", 63, (63, 16, 100)),
+    ("libavcodec", 63, (63, 24, 100)),
+    ("libavfilter", 12, (12, 8, 100)),
+    ("libavutil", 61, (61, 19, 100)),
 ];
 const REQUIRED_ENCODERS: &[&str] = &[
     "aac",
@@ -261,12 +265,39 @@ impl MediaEngine for NativeEngine {
 
     fn probe(&self, path: &Path) -> Result<MediaInfo, EngineError> {
         ensure_initialized()?;
-        let input = ffmpeg::format::input(path)
+        let mut input = ffmpeg::format::input(path)
             .map_err(|error| EngineError::InvalidMedia(format!("{}: {error}", path.display())))?;
-        let streams = input
+        let mut streams = input
             .streams()
             .map(|stream| stream_info(&stream))
             .collect::<Vec<_>>();
+        let mut duration = microseconds_to_duration(input.duration());
+        if streams.iter().any(|stream| {
+            stream.kind == StreamKind::Video
+                && !stream.is_attached_picture
+                && suspicious_video_duration(stream.frame_count, stream.frame_rate, duration)
+        }) {
+            let mut ends = vec![None; streams.len()];
+            // Some MP4 files have truncated duration headers but intact sample
+            // tables. Validate against packet timestamps, never frame count alone.
+            for (stream, packet) in input.packets() {
+                if let Some(pts) = packet.pts().or_else(|| packet.dts()) {
+                    let end = pts.saturating_add(packet.duration().max(0));
+                    if let Some(end) = stream_duration(end, stream.time_base()) {
+                        let previous = ends[stream.index()].unwrap_or(Duration::ZERO);
+                        ends[stream.index()] = Some(previous.max(end));
+                    }
+                }
+            }
+            for stream in &mut streams {
+                if matches!(stream.kind, StreamKind::Video | StreamKind::Audio)
+                    && let Some(end) = ends[stream.index]
+                {
+                    stream.duration = Some(end);
+                    duration = Some(duration.unwrap_or_default().max(end));
+                }
+            }
+        }
         let primary_video = streams
             .iter()
             .find(|stream| stream.kind == StreamKind::Video && !stream.is_attached_picture);
@@ -274,7 +305,7 @@ impl MediaEngine for NativeEngine {
         Ok(MediaInfo {
             path: path.to_path_buf(),
             container_name: input.format().name().to_owned(),
-            duration: microseconds_to_duration(input.duration()),
+            duration,
             file_size: std::fs::metadata(path).ok().map(|metadata| metadata.len()),
             bit_rate: positive_u64(input.bit_rate()),
             width: primary_video.and_then(|stream| stream.width),
@@ -646,6 +677,20 @@ fn container_from_path(path: &Path) -> Result<Container, EngineError> {
     }
 }
 
+fn suspicious_video_duration(
+    frames: Option<u64>,
+    rate: Option<f64>,
+    duration: Option<Duration>,
+) -> bool {
+    let (Some(frames), Some(rate), Some(duration)) = (frames, rate, duration) else {
+        return false;
+    };
+    #[expect(clippy::cast_precision_loss, reason = "duration consistency heuristic")]
+    let estimated = frames as f64 / rate;
+    let declared = duration.as_secs_f64();
+    estimated.is_finite() && estimated > declared * 1.1 && estimated - declared > 10.0
+}
+
 fn validate_output(
     source: &MediaInfo,
     output: &MediaInfo,
@@ -900,6 +945,11 @@ fn stream_info(stream: &ffmpeg::Stream<'_>) -> MediaStream {
         tagged_frame_count,
     );
     let raw = unsafe { &*parameters.as_ptr() };
+    let (width, height) = if kind == StreamKind::Video {
+        Orientation::from_stream(stream).dimensions(raw.width, raw.height)
+    } else {
+        (raw.width, raw.height)
+    };
 
     MediaStream {
         index: stream.index(),
@@ -917,8 +967,8 @@ fn stream_info(stream: &ffmpeg::Stream<'_>) -> MediaStream {
         frame_count,
         frame_rate: rational_to_positive_f64(stream.rate())
             .or_else(|| rational_to_positive_f64(stream.avg_frame_rate())),
-        width: positive_u32(raw.width),
-        height: positive_u32(raw.height),
+        width: positive_u32(width),
+        height: positive_u32(height),
         sample_rate: positive_u32(raw.sample_rate),
         channels: positive_u32(raw.ch_layout.nb_channels),
         language: metadata.get("language").cloned(),
@@ -1190,6 +1240,37 @@ mod tests {
         parse_duration, positive_seconds_to_duration, semantic_frame_count, stream_duration,
         unpack_version,
     };
+
+    #[test]
+    fn detects_short_duration_headers_without_scanning_normal_or_unknown_durations() {
+        use super::suspicious_video_duration as suspicious;
+        assert!(suspicious(
+            Some(158_151),
+            Some(60.0),
+            Some(Duration::from_secs(180))
+        ));
+        assert!(!suspicious(
+            Some(158_151),
+            Some(60.0),
+            Some(Duration::from_secs(2636))
+        ));
+        assert!(!suspicious(
+            Some(600),
+            Some(60.0),
+            Some(Duration::from_secs(9))
+        ));
+        assert!(!suspicious(
+            None,
+            Some(60.0),
+            Some(Duration::from_secs(180))
+        ));
+        assert!(!suspicious(
+            Some(158_151),
+            None,
+            Some(Duration::from_secs(180))
+        ));
+        assert!(!suspicious(Some(158_151), Some(60.0), None));
+    }
 
     #[test]
     fn unpacks_ffmpeg_library_versions() {

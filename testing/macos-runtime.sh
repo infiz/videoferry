@@ -9,7 +9,7 @@ if [[ "$(uname -s)" != "Darwin" || "$(uname -m)" != "arm64" ]]; then
     exit 1
 fi
 
-ffmpeg_dir="${FFMPEG_DIR:-$workspace_root/.local/ffmpeg/macos-aarch64}"
+ffmpeg_dir="${FFMPEG_DIR:-$workspace_root/.local/ffmpeg/ffmpeg-9.1-macos-aarch64}"
 app_bundle="$workspace_root/dist/macos/VideoFerry.app"
 app_binary="$app_bundle/Contents/MacOS/VideoFerry"
 source_base64="$workspace_root/testing/assets/synthetic-smoke-source.mp4.base64"

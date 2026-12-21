@@ -1111,6 +1111,9 @@ impl ConverterApp {
                 )
                 .clicked()
             {
+                if let Some(id) = self.selected_id.clone() {
+                    self.prepare_failed_task_for_run(&id);
+                }
                 self.queue_run_state = QueueRunState::RunningSelected;
                 let _ = self.start_selected(ui.ctx());
             }
@@ -3431,7 +3434,7 @@ impl ConverterApp {
         ui.label("FFmpeg and FFmpeg-derived libraries are bound in-process; ffmpeg and ffprobe executables are not used.");
         ui.add_space(8.0);
         ui.strong("Licensing");
-        ui.label("The active FFmpeg runtime reports its license in the engine line above. The Windows FFmpeg 9.0.2 distribution is GPL-3.0-or-later. The application repository license must be finalized before publishing these Rust crates.");
+        ui.label("The active FFmpeg runtime reports its license in the engine line above. The bundled Windows FFmpeg distribution is GPL-3.0-or-later. The application repository license must be finalized before publishing these Rust crates.");
         ui.add_space(8.0);
         egui::CollapsingHeader::new("Embedded engine manifest")
             .default_open(false)
@@ -3985,6 +3988,10 @@ impl ConverterApp {
 
     fn start_queue(&mut self, context: &egui::Context) {
         self.completion_notice.clear();
+        let failed_ids = self.task_run_failures.keys().cloned().collect::<Vec<_>>();
+        for id in failed_ids {
+            self.prepare_failed_task_for_run(&id);
+        }
         let pending_ids = self
             .queue
             .tasks()
@@ -3997,6 +4004,18 @@ impl ConverterApp {
         }
         self.queue_run_state = QueueRunState::Running;
         self.start_next_pending(context);
+    }
+
+    // Failures exclude files only for the current run, so an automatic
+    // continuation cannot loop forever. An explicit new run retries them.
+    fn prepare_failed_task_for_run(&mut self, id: &str) {
+        if self.task_run_failures.remove(id).is_some()
+            && let Some(task) = self.queue.task_mut(id)
+        {
+            task.status = QueueStatus::Pending;
+            task.error = None;
+            task.complete_time.clear();
+        }
     }
 
     fn start_next_pending(&mut self, context: &egui::Context) {
@@ -5424,6 +5443,9 @@ impl SlintController {
 
     pub fn start_selected(&mut self) {
         if self.app.worker.is_none() {
+            if let Some(id) = self.app.selected_id.clone() {
+                self.app.prepare_failed_task_for_run(&id);
+            }
             self.app.queue_run_state = QueueRunState::RunningSelected;
             self.app.start_selected(&self.context);
         }
@@ -5578,6 +5600,29 @@ impl SlintController {
 
     pub fn retry_selected(&mut self) {
         self.app.rerun_selected();
+    }
+
+    pub fn retry_task(&mut self, index: usize) {
+        let Some(task) = self.app.queue.tasks().get(index) else {
+            return;
+        };
+        if matches!(task.status, QueueStatus::Running | QueueStatus::Paused) {
+            "This task is already running".clone_into(&mut self.app.activity);
+            return;
+        }
+        self.select_task(index);
+        self.retry_selected();
+        let ready = self.app.selected_id.as_deref().is_some_and(|id| {
+            self.app
+                .queue
+                .task(id)
+                .is_some_and(|task| task.status == QueueStatus::Pending)
+        });
+        if ready && self.app.worker.is_none() {
+            self.start_selected();
+        } else if ready {
+            "Retry queued; the current conversion will continue".clone_into(&mut self.app.activity);
+        }
     }
 
     pub fn clear_queue(&mut self) {
@@ -7656,7 +7701,7 @@ fn finalize_conversion_replacing_output(
     backup: &std::path::Path,
     task_id: &str,
 ) -> Result<(), EngineError> {
-    if output == input || !output.exists() {
+    if paths_refer_to_same_file(output, input) || !output.exists() {
         return finalize_conversion(input, staging, output, backup);
     }
 
@@ -7701,7 +7746,7 @@ fn finalize_conversion(
     output: &std::path::Path,
     backup: &std::path::Path,
 ) -> Result<(), EngineError> {
-    if output != input && output.exists() {
+    if !paths_refer_to_same_file(output, input) && output.exists() {
         let _ = std::fs::remove_file(staging);
         return Err(EngineError::Failed(format!(
             "publishing converted output: output already exists: {}",
@@ -7732,6 +7777,16 @@ fn finalize_conversion(
     }
     let _ = std::fs::remove_file(staging);
     Ok(())
+}
+
+fn paths_refer_to_same_file(left: &std::path::Path, right: &std::path::Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 fn copy_new_file(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
@@ -8692,7 +8747,7 @@ mod tests {
     #[test]
     fn packaged_runtime_verification_reports_the_pinned_direct_engine() {
         let report = packaged_runtime_report().unwrap();
-        assert!(report.starts_with("runtime=ok\nengine=FFmpeg 9.0.2"));
+        assert!(report.starts_with("runtime=ok\nengine=FFmpeg 9.1"));
         assert!(
             report.contains("required_encoders=aac,ac3,libsvtav1,libx264,libx265,mov_text,srt")
         );
@@ -8819,6 +8874,33 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), b"source");
         assert!(!staging.exists());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn conversion_preserves_original_when_extension_case_changes() {
+        let root = temporary_test_directory("replace-extension-case");
+        let source = root.join("DJI_0001.MP4");
+        let output = root.join("DJI_0001.mp4");
+        let staging = root.join("converted.stage.mp4");
+        let backup = root.join("original").join("DJI_0001.MP4");
+        std::fs::write(&source, b"original camera footage").unwrap();
+        std::fs::write(&staging, b"converted footage").unwrap();
+
+        finalize_conversion_replacing_output(&source, &staging, &output, &backup, "task").unwrap();
+
+        assert_eq!(std::fs::read(&output).unwrap(), b"converted footage");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"original camera footage");
+        assert!(!staging.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        let task = QueueTask::new(
+            "task",
+            "Camera videos",
+            vec![root.clone()],
+            default_settings(ContentMode::CameraVideos, Encoder::X265),
+        );
+        assert!(remaining_task_inputs(&task, None).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -9984,6 +10066,124 @@ mod tests {
         assert!(!should_inhibit_sleep(false, true, false));
         assert!(!should_inhibit_sleep(true, false, false));
         assert!(!should_inhibit_sleep(true, true, true));
+    }
+
+    #[test]
+    fn retry_task_while_converting_requeues_failures_without_replacing_worker() {
+        let root = temporary_test_directory("retry-during-conversion");
+        let mut controller = SlintController::new();
+        controller.app.state_store = super::StateStore::at(root.clone());
+        controller.app.queue.clear();
+        controller.app.task_run_failures.clear();
+        let settings = default_settings(ContentMode::Tv, Encoder::X265);
+        let active_path = root.join("active.mkv");
+        let failed_path = root.join("failed.mkv");
+        std::fs::write(&failed_path, b"source").unwrap();
+        let mut active = QueueTask::new(
+            "active",
+            "Active",
+            vec![active_path.clone()],
+            settings.clone(),
+        );
+        active.status = QueueStatus::Running;
+        let mut failed = QueueTask::new("failed", "Failed", vec![failed_path.clone()], settings);
+        failed.status = QueueStatus::Completed;
+        failed.error = Some("1 file(s) failed".to_owned());
+        failed.complete_time = "previous run".to_owned();
+        controller.app.queue.add(active).unwrap();
+        controller.app.queue.add(failed).unwrap();
+        controller.app.task_run_failures.insert(
+            "failed".to_owned(),
+            HashMap::from([(failed_path.clone(), "decode error".to_owned())]),
+        );
+        let (_, receiver) = super::mpsc::channel();
+        let control = super::Arc::new(ConversionControl::new());
+        controller.app.worker = Some(super::WorkerState {
+            task_id: "active".to_owned(),
+            target: active_path,
+            started_local: String::new(),
+            receiver,
+            control: super::Arc::clone(&control),
+            paused: false,
+            started_at: super::Instant::now(),
+            paused_at: None,
+            paused_duration: Duration::ZERO,
+        });
+        controller.app.queue_run_state = QueueRunState::Running;
+
+        controller.retry_task(1);
+
+        let task = controller.app.queue.task("failed").unwrap();
+        assert_eq!(task.status, QueueStatus::Pending);
+        assert!(task.error.is_none());
+        assert!(task.complete_time.is_empty());
+        assert_eq!(
+            remaining_task_inputs(task, controller.app.task_run_failures.get("failed")),
+            [failed_path]
+        );
+        assert!(controller.app.queue_run_state == QueueRunState::Running);
+        let worker = controller.app.worker.as_ref().unwrap();
+        assert_eq!(worker.task_id, "active");
+        assert!(super::Arc::ptr_eq(&worker.control, &control));
+        controller.retry_task(0);
+        assert_eq!(
+            controller.app.queue.task("active").unwrap().status,
+            QueueStatus::Running
+        );
+        assert_eq!(
+            controller.app.queue.task("failed").unwrap().status,
+            QueueStatus::Pending
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn explicit_new_run_retries_failures_but_keeps_intentional_skips() {
+        let root = temporary_test_directory("restart-failed-files");
+        let mut controller = SlintController::new();
+        controller.app.state_store = super::StateStore::at(root.clone());
+        controller.app.queue.clear();
+        controller.app.task_run_failures.clear();
+        let failed = root.join("failed.mkv");
+        let skipped = root.join("skipped.mkv");
+        std::fs::write(&failed, b"source").unwrap();
+        std::fs::write(&skipped, b"source").unwrap();
+        let mut task = QueueTask::new(
+            "retry",
+            "Retry",
+            vec![failed.clone(), skipped.clone()],
+            default_settings(ContentMode::Tv, Encoder::X265),
+        );
+        task.skipped_paths.push(skipped.clone());
+        for status in [QueueStatus::Pending, QueueStatus::Completed] {
+            controller.app.queue.clear();
+            task.status = status;
+            task.error = Some("1 file failed".to_owned());
+            task.complete_time = "previous run".to_owned();
+            controller.app.queue.add(task.clone()).unwrap();
+            controller.app.task_run_failures.insert(
+                "retry".to_owned(),
+                HashMap::from([(failed.clone(), "Invalid argument".to_owned())]),
+            );
+            assert!(
+                remaining_task_inputs(
+                    controller.app.queue.task("retry").unwrap(),
+                    controller.app.task_run_failures.get("retry")
+                )
+                .is_empty()
+            );
+            controller.app.prepare_failed_task_for_run("retry");
+            let retried = controller.app.queue.task("retry").unwrap();
+            assert_eq!(retried.status, QueueStatus::Pending);
+            assert!(retried.error.is_none());
+            assert!(retried.complete_time.is_empty());
+            assert_eq!(retried.skipped_paths, std::slice::from_ref(&skipped));
+            assert_eq!(
+                remaining_task_inputs(retried, controller.app.task_run_failures.get("retry")),
+                std::slice::from_ref(&failed)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,30 +1,30 @@
 schema_version = 1
-ffmpeg_version = "9.0.2"
-ffmpeg_source_commit = "946fcce07b"
+ffmpeg_version = "9.1"
+ffmpeg_source_commit = "74e4393595cf2b5857f0da925c4e0dd74ea306e5"
 binding_crate = "ffmpeg-next"
-binding_version = "9.0.0"
+binding_version = "9.1.0"
 license = "GPL-3.0-or-later"
 
 [libraries]
-avcodec = "63.1.102"
-avfilter = "12.1.102"
-avformat = "63.1.102"
-avutil = "61.1.102"
+avcodec = "63.24.100"
+avfilter = "12.8.100"
+avformat = "63.16.100"
+avutil = "61.19.100"
 
 [windows_x86_64]
-status = "checksum-native-tests-and-animation-conversion-verified"
+status = "checksum-and-local-native-tests-verified-release-build-pending"
 distribution = "Gyan release full shared"
-archive = "ffmpeg-9.0.2-full_build-shared.7z"
-url = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build-shared.7z"
-sha256 = "4d2060a8b34a940aa47d785142055bb92a63053781e55f2ace4546edd519a8f5"
-runtime_directory = ".local/ffmpeg/ffmpeg-9.0.2-full_build-shared"
+archive = "ffmpeg-9.1-full_build-shared.7z"
+url = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-full_build-shared.7z"
+sha256 = "6bc6f09cd4379ed914489728044c1e0115861a9d47f7a1c07d71b8bec02708d7"
+runtime_directory = ".local/ffmpeg/ffmpeg-9.1-full_build-shared"
 
 [macos_aarch64]
 status = "pinned-source-recipe-and-package-verifier-added-native-runtime-pending"
 distribution = "VideoFerry signed shared-library bundle"
-archive = "ffmpeg-9.0.2.tar.xz"
-url = "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz"
-sha256 = "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
-runtime_directory = ".local/ffmpeg/macos-aarch64"
+archive = "ffmpeg-9.1.tar.xz"
+url = "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz"
+sha256 = "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
+runtime_directory = ".local/ffmpeg/ffmpeg-9.1-macos-aarch64"
 build_recipe = "packaging/macos/build-ffmpeg-sdk.sh"
 homebrew_build_dependencies = ["pkgconf", "nasm", "x264", "x265", "svt-av1", "vid.stab"]

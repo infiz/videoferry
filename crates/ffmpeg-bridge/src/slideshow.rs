@@ -13,6 +13,7 @@ use videoferry_core::{
 
 use crate::PhotoThumbnail;
 use crate::mux::write_interleaved;
+use crate::orientation::Orientation;
 use crate::remux::PartialOutput;
 use crate::slideshow_audio::{self, AudioEncoder};
 use crate::slideshow_collage::{self, Cell, ImageSize};
@@ -66,43 +67,6 @@ enum Transition {
     Dissolve,
     Pixelize,
     HorizontalBlur,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ImageOrientation {
-    Normal,
-    FlipHorizontal,
-    Rotate180,
-    FlipVertical,
-    Transpose,
-    RotateClockwise,
-    Transverse,
-    RotateCounterClockwise,
-}
-
-impl ImageOrientation {
-    const fn filter_prefix(self) -> &'static str {
-        match self {
-            Self::Normal => "",
-            Self::FlipHorizontal => "hflip,",
-            Self::Rotate180 => "hflip,vflip,",
-            Self::FlipVertical => "vflip,",
-            Self::Transpose => "transpose=clock,hflip,",
-            Self::RotateClockwise => "transpose=clock,",
-            Self::Transverse => "transpose=clock,vflip,",
-            Self::RotateCounterClockwise => "transpose=cclock,",
-        }
-    }
-
-    const fn swaps_axes(self) -> bool {
-        matches!(
-            self,
-            Self::Transpose
-                | Self::RotateClockwise
-                | Self::Transverse
-                | Self::RotateCounterClockwise
-        )
-    }
 }
 
 struct SlidePlan {
@@ -563,11 +527,7 @@ fn prepare_slide_cache(
 
 fn probe_image_size(path: &Path) -> Result<ImageSize, EngineError> {
     let (_, _, frame) = decode_image_frame(path)?;
-    let (width, height) = if image_orientation(&frame).swaps_axes() {
-        (frame.height(), frame.width())
-    } else {
-        (frame.width(), frame.height())
-    };
+    let (width, height) = Orientation::from_frame(&frame).dimensions(frame.width(), frame.height());
     Ok(ImageSize {
         width: width.max(1),
         height: height.max(1),
@@ -645,7 +605,7 @@ fn decode_fitted(
 
 fn decode_transformed(path: &Path, chain: &str) -> Result<ffmpeg::frame::Video, EngineError> {
     let (decoder, time_base, frame) = decode_image_frame(path)?;
-    let orientation = image_orientation(&frame);
+    let orientation = Orientation::from_frame(&frame);
     let oriented_chain = format!("{}{chain}", orientation.filter_prefix());
     apply_image_filter(&decoder, &frame, time_base, &oriented_chain)
 }
@@ -687,54 +647,6 @@ fn decode_image_frame(
             EngineError::InvalidMedia(format!("could not decode image: {}", path.display()))
         })
         .map(|frame| (decoder, time_base, frame))
-}
-
-fn image_orientation(frame: &ffmpeg::frame::Video) -> ImageOrientation {
-    let Some(side_data) = frame.side_data(ffmpeg::util::frame::side_data::Type::DisplayMatrix)
-    else {
-        return ImageOrientation::Normal;
-    };
-    let matrix = side_data.data();
-    let Some(a) = matrix_axis(matrix, 0) else {
-        return ImageOrientation::Normal;
-    };
-    let Some(b) = matrix_axis(matrix, 1) else {
-        return ImageOrientation::Normal;
-    };
-    let Some(d) = matrix_axis(matrix, 3) else {
-        return ImageOrientation::Normal;
-    };
-    let Some(e) = matrix_axis(matrix, 4) else {
-        return ImageOrientation::Normal;
-    };
-    orientation_from_axes(a, b, d, e)
-}
-
-fn matrix_axis(matrix: &[u8], index: usize) -> Option<i8> {
-    let start = index.checked_mul(size_of::<i32>())?;
-    let bytes: [u8; 4] = matrix
-        .get(start..start + size_of::<i32>())?
-        .try_into()
-        .ok()?;
-    let value = i32::from_ne_bytes(bytes);
-    Some(match value {
-        ..=-32_768 => -1,
-        32_768.. => 1,
-        _ => 0,
-    })
-}
-
-const fn orientation_from_axes(a: i8, b: i8, d: i8, e: i8) -> ImageOrientation {
-    match (a, b, d, e) {
-        (-1, 0, 0, 1) => ImageOrientation::FlipHorizontal,
-        (-1, 0, 0, -1) => ImageOrientation::Rotate180,
-        (1, 0, 0, -1) => ImageOrientation::FlipVertical,
-        (0, 1, 1, 0) => ImageOrientation::Transpose,
-        (0, 1, -1, 0) => ImageOrientation::RotateClockwise,
-        (0, -1, -1, 0) => ImageOrientation::Transverse,
-        (0, -1, 1, 0) => ImageOrientation::RotateCounterClockwise,
-        _ => ImageOrientation::Normal,
-    }
 }
 
 fn receive_frame(
@@ -1621,9 +1533,9 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ImageOrientation, PythonRandom, frame_count, horizontal_blur_row, image_chunk_ranges,
-        natural_key, orientation_from_axes, pixelized_coordinate, slideshow_transition_sequence,
-        transition_duration, transition_sequence,
+        PythonRandom, frame_count, horizontal_blur_row, image_chunk_ranges, natural_key,
+        pixelized_coordinate, slideshow_transition_sequence, transition_duration,
+        transition_sequence,
     };
 
     #[test]
@@ -1660,32 +1572,6 @@ mod tests {
             PythonRandom::from_string(concat!("photo1.jpg\0photo2.jpg\0photo10.jpg\0", "4"));
         let actual = (0..8).map(|_| random.rand_below(20)).collect::<Vec<_>>();
         assert_eq!(actual, [11, 6, 10, 6, 3, 9, 1, 14]);
-    }
-
-    #[test]
-    fn maps_all_exif_display_matrices_to_python_transforms() {
-        let cases = [
-            ((1, 0, 0, 1), ImageOrientation::Normal),
-            ((-1, 0, 0, 1), ImageOrientation::FlipHorizontal),
-            ((-1, 0, 0, -1), ImageOrientation::Rotate180),
-            ((1, 0, 0, -1), ImageOrientation::FlipVertical),
-            ((0, 1, 1, 0), ImageOrientation::Transpose),
-            ((0, 1, -1, 0), ImageOrientation::RotateClockwise),
-            ((0, -1, -1, 0), ImageOrientation::Transverse),
-            ((0, -1, 1, 0), ImageOrientation::RotateCounterClockwise),
-        ];
-        for ((a, b, d, e), expected) in cases {
-            assert_eq!(orientation_from_axes(a, b, d, e), expected);
-        }
-    }
-
-    #[test]
-    fn rotated_exif_orientations_swap_layout_axes() {
-        assert!(ImageOrientation::Transpose.swaps_axes());
-        assert!(ImageOrientation::RotateClockwise.swaps_axes());
-        assert!(ImageOrientation::Transverse.swaps_axes());
-        assert!(ImageOrientation::RotateCounterClockwise.swaps_axes());
-        assert!(!ImageOrientation::Rotate180.swaps_axes());
     }
 
     #[test]

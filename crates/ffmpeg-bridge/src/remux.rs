@@ -11,7 +11,7 @@ use videoferry_core::{
 };
 
 use crate::chapters::copy_chapters;
-use crate::mux::{normalize_copied_audio_channel_layout, write_interleaved};
+use crate::mux::{CopiedAudioTimestamps, normalize_copied_audio_channel_layout, write_interleaved};
 use crate::progress::ProgressMetadata;
 use crate::subtitle::SubtitleTranscoder;
 
@@ -74,12 +74,17 @@ impl PartialOutput {
                 destination.display()
             )));
         }
-        std::fs::hard_link(&self.path, destination).map_err(|error| {
+        #[cfg(windows)]
+        let published = move_without_replacing(&self.path, destination);
+        #[cfg(not(windows))]
+        let published = std::fs::hard_link(&self.path, destination);
+        published.map_err(|error| {
             EngineError::Failed(format!(
                 "could not publish validated output {}: {error}",
                 destination.display()
             ))
         })?;
+        #[cfg(not(windows))]
         std::fs::remove_file(&self.path).map_err(|error| {
             EngineError::Failed(format!(
                 "output was published but temporary link {} could not be removed: {error}",
@@ -89,6 +94,32 @@ impl PartialOutput {
         self.armed = false;
         Ok(())
     }
+}
+
+// Windows can deny hard links even when a folder allows new files and renames.
+// The partial file is a sibling of the destination. Do not allow replacement
+// or a cross-volume copy, even if another writer wins the race after exists().
+#[cfg(windows)]
+fn move_without_replacing(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    }
+
+    let from = wide_path(source)?;
+    let to = wide_path(destination)?;
+    // SAFETY: Both buffers are NUL-terminated and live for the synchronous call.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 impl Drop for PartialOutput {
@@ -190,6 +221,7 @@ impl PacketCopy<'_> {
         let mut video_packets = 0_u64;
         let mut last_progress = None;
         let mut next_dts = vec![None; self.mapping.len()];
+        let mut audio_timestamps = vec![CopiedAudioTimestamps::default(); self.mapping.len()];
         for (input_stream, mut packet) in input.packets() {
             match self.control.checkpoint() {
                 ControlDecision::Continue => {}
@@ -243,6 +275,9 @@ impl PacketCopy<'_> {
             packet.rescale_ts(input_time_base, output_time_base);
             packet.set_position(-1);
             packet.set_stream(output_index);
+            if input_stream.parameters().medium() == ffmpeg::media::Type::Audio {
+                audio_timestamps[input_index].normalize(&mut packet);
+            }
             write_interleaved(&mut packet, output)?;
 
             if Some(input_index) == self.plan.video_input_index {
@@ -430,6 +465,26 @@ fn positive_rational(value: ffmpeg::Rational) -> bool {
 #[cfg(test)]
 mod tests {
     use super::synthesize_missing_timestamps;
+
+    #[cfg(windows)]
+    #[test]
+    fn publishes_once_without_replacing_a_competing_output() {
+        let root = std::env::temp_dir().join(format!("videoferry-publish-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let destination = root.join("相機.mp4");
+        let first = super::PartialOutput::new(&destination).unwrap();
+        let second = super::PartialOutput::new(&destination).unwrap();
+        std::fs::write(first.path(), b"first").unwrap();
+        std::fs::write(second.path(), b"second").unwrap();
+        first.commit(&destination).unwrap();
+        let err = super::move_without_replacing(second.path(), &destination).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"first");
+        assert_eq!(std::fs::read(second.path()).unwrap(), b"second");
+        drop(second);
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn reconstructs_leading_decode_timestamps_for_reordered_video() {

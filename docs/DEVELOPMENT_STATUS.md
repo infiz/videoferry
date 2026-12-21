@@ -42,8 +42,8 @@ atomic publication. Existing named Trim clips are replaced like Python using
 a rollback-safe same-folder publish; Stabilize and Slideshow preserve an output
 that appears after scheduling. Ordinary converter targets also replace an
 existing different-extension destination like Python, while preserving it for
-rollback until the new output is published. DTS audio is decoded and re-encoded as 640 kb/s AC-3 for
-Matroska. Text subtitles are converted between SRT and `mov_text` when the
+rollback until the new output is published. Valid source audio streams, including DTS,
+are copied. Text subtitles are converted between SRT and `mov_text` when the
 destination container requires it. Unknown audio and sparse/bad subtitle
 streams are excluded by the shared stream policy. Matroska attachments are
 copied, data streams are excluded, and chapters are preserved or clipped and

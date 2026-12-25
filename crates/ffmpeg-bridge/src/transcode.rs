@@ -15,7 +15,7 @@ use crate::orientation::Orientation;
 use crate::progress::{ProgressMetadata, ProgressPhase, phase_progress};
 use crate::remux::PartialOutput;
 use crate::stabilize::{self, StabilizationPlan};
-use crate::subtitle::SubtitleTranscoder;
+use crate::subtitle::{OpeningSubtitles, SubtitleTranscoder};
 
 const PREVIEW_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -176,12 +176,10 @@ pub(super) fn write_video_transcode(
     output
         .write_header()
         .map_err(|error| EngineError::Failed(format!("writing output header: {error}")))?;
-    let output_time_bases = output
-        .streams()
-        .map(|stream| stream.time_base())
-        .collect::<Vec<_>>();
+    let output_time_bases: Vec<_> = output.streams().map(|stream| stream.time_base()).collect();
 
     let mut audio_timestamps = vec![CopiedAudioTimestamps::default(); output_time_bases.len()];
+    let mut opening = OpeningSubtitles::probe(input_path, &input, plan)?;
     for (stream, mut packet) in input.packets() {
         if control.checkpoint() != ControlDecision::Continue {
             return Err(EngineError::Cancelled);
@@ -190,6 +188,7 @@ pub(super) fn write_video_transcode(
         let Some(output_index) = setup.mapping[input_index] else {
             continue;
         };
+        opening.restore(&mut packet);
         if Some(input_index) == plan.video_input_index {
             if let Err(error) = setup.transcoder.decoder.send_packet(&packet) {
                 if error == ffmpeg::Error::InvalidData {

@@ -1,10 +1,94 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::Rescale;
-use videoferry_core::{EngineError, SubtitleStreamAction};
+use videoferry_core::{EngineError, StreamPlan, SubtitleStreamAction};
 
 use crate::mux::write_interleaved;
 
 const ENCODE_BUFFER_SIZE: usize = 1_048_576;
+
+/// During probing, `FFmpeg` can backfill a run of untimed Matroska cues at
+/// zero using the first timed cue's duration. Their invented timestamps
+/// can extend far past the next dialogue. Read the original block timing
+/// separately: disabling timestamp fill on the main input would also lose
+/// timestamps on laced audio packets.
+#[derive(Default)]
+pub(super) struct OpeningSubtitles {
+    untimed: BTreeSet<(usize, isize)>,
+}
+
+impl OpeningSubtitles {
+    pub(super) fn probe(
+        path: &Path,
+        input: &ffmpeg::format::context::Input,
+        plan: &StreamPlan,
+    ) -> Result<Self, EngineError> {
+        let mut opening = Self::default();
+        if !input
+            .format()
+            .name()
+            .split(',')
+            .any(|name| name == "matroska")
+        {
+            return Ok(opening);
+        }
+        let mut tracks: BTreeSet<_> = plan
+            .subtitles
+            .iter()
+            .filter_map(|sub| input.stream(sub.input_index))
+            .filter(|stream| {
+                stream.start_time() == 0
+                    && matches!(
+                        stream.parameters().id(),
+                        ffmpeg::codec::Id::ASS | ffmpeg::codec::Id::SSA
+                    )
+            })
+            .map(|stream| stream.index())
+            .collect();
+        if tracks.is_empty() {
+            return Ok(opening);
+        }
+        let mut options = ffmpeg::Dictionary::new();
+        options.set("fflags", "+nofillin");
+        let mut raw = ffmpeg::format::input_with_dictionary(path, options)
+            .map_err(|error| ffmpeg_failure_at("reading original subtitle timestamps", error))?;
+        // Bound the extra read even when a track has no subsequent cues.
+        for (stream, packet) in raw.packets().take(4096) {
+            let index = stream.index();
+            if Some(index) == plan.video_input_index
+                && packet.pts().is_some_and(|pts| {
+                    pts.rescale(stream.time_base(), ffmpeg::Rational(1, 1000)) > 1000
+                })
+            {
+                break;
+            }
+            if !tracks.contains(&index) {
+                continue;
+            }
+            if packet.pts() == Some(0) && packet.duration() == 0 && packet.position() >= 0 {
+                opening.untimed.insert((index, packet.position()));
+            } else if packet.pts().is_some_and(|pts| pts > 0) {
+                tracks.remove(&index);
+                if tracks.is_empty() {
+                    break;
+                }
+            }
+        }
+        Ok(opening)
+    }
+
+    pub(super) fn restore(&mut self, packet: &mut ffmpeg::Packet) {
+        if self.untimed.remove(&(packet.stream(), packet.position())) {
+            packet.set_pts(Some(0));
+            packet.set_dts(Some(0));
+            // One Matroska tick prevents readers from inferring the same
+            // spurious durations when probing the newly written file.
+            packet.set_duration(1);
+        }
+    }
+}
 
 pub(super) struct SubtitleTranscoder {
     output_index: usize,

@@ -49,9 +49,13 @@ pub(super) fn write_interleaved(
 ) -> Result<(), EngineError> {
     #[cfg(feature = "test-fault-injection")]
     maybe_fail_for_disk_full()?;
-    packet
-        .write_interleaved(output)
-        .map_err(|error| EngineError::Failed(error.to_string()))
+    // The muxer consumes the packet even on failure.
+    let (stream, pts, dts) = (packet.stream(), packet.pts(), packet.dts());
+    packet.write_interleaved(output).map_err(|error| {
+        EngineError::Failed(format!(
+            "writing output stream {stream} (PTS {pts:?}, DTS {dts:?}): {error}"
+        ))
+    })
 }
 
 /// Supplies the conventional layout for copied audio that reports only a

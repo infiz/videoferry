@@ -25,6 +25,10 @@ and compares normalized `ffprobe` results for:
   chunked variants
 - Balanced stabilization x265 MKV
 - Inclusive trim copy
+- Matroska with two ASS tracks, untimed opening events and overlapping dialogue.
+  Animation and trim preserve simultaneous cue starts. Untimed events at zero
+  get one tick so readers cannot infer later timestamps, and trimming clips
+  cues that would otherwise extend the output past the cut.
 - H.264, HEVC, and AV1 NVENC for TV MKV, Camera MP4, Photo slideshow, and
   Balanced stabilization when each encoder passes a real two-frame hardware
   probe

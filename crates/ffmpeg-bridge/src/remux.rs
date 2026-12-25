@@ -13,13 +13,14 @@ use videoferry_core::{
 use crate::chapters::copy_chapters;
 use crate::mux::{CopiedAudioTimestamps, normalize_copied_audio_channel_layout, write_interleaved};
 use crate::progress::ProgressMetadata;
-use crate::subtitle::SubtitleTranscoder;
+use crate::subtitle::{OpeningSubtitles, SubtitleTranscoder};
 
 static PARTIAL_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 struct PacketCopy<'a> {
     plan: &'a StreamPlan,
+    opening: OpeningSubtitles,
     mapping: &'a [Option<usize>],
     subtitle_mapping: &'a [Option<usize>],
     subtitle_transcoders: &'a mut [SubtitleTranscoder],
@@ -167,15 +168,19 @@ pub(super) fn write_trimmed_copy(
     let end_micros = start_micros
         .checked_add(duration_micros)
         .ok_or_else(|| EngineError::Unsupported("trim range is too large".to_owned()))?;
-    if start_micros > 0 {
+    let opening = if start_micros > 0 {
         input
             .seek(start_micros, ..start_micros)
             .map_err(ffmpeg_failure)?;
-    }
+        OpeningSubtitles::default()
+    } else {
+        OpeningSubtitles::probe(input_path, &input, plan)?
+    };
 
     let started_at = Instant::now();
     let video_packets = PacketCopy {
         plan,
+        opening,
         mapping: &mapping.output_indices,
         subtitle_mapping: &mapping.subtitle_mapping,
         subtitle_transcoders: &mut mapping.subtitle_transcoders,
@@ -235,6 +240,7 @@ impl PacketCopy<'_> {
                 continue;
             };
             let input_time_base = self.input_time_bases[input_index];
+            self.opening.restore(&mut packet);
             synthesize_missing_timestamps(
                 &mut packet,
                 self.decode_delays[input_index],
@@ -250,6 +256,16 @@ impl PacketCopy<'_> {
             });
             if packet_micros.is_some_and(|timestamp| timestamp >= self.end_micros) {
                 continue;
+            }
+            // A cue crossing the cut must not extend the container duration
+            // past the last video frame and fail output validation.
+            if input_stream.parameters().medium() == ffmpeg::media::Type::Subtitle
+                && let Some(pts) = packet.pts()
+            {
+                let end = self
+                    .end_micros
+                    .rescale(ffmpeg::Rational(1, 1_000_000), input_time_base);
+                packet.set_duration(packet.duration().min(end.saturating_sub(pts).max(0)));
             }
 
             let timestamp_offset = self

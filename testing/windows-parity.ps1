@@ -606,6 +606,45 @@ try {
     $sparseOutputStreams = @($sparseSubtitleProbe.streams | Where-Object { $_.codec_type -eq 'subtitle' })
     Assert-Equal $sparseOutputStreams.Count 1 'Sparse one-frame subtitle rejection'
 
+    # An attachment keeps stream discovery running long enough for FFmpeg
+    # to infer durations for the three opening cues on each ASS track.
+    $openingAss = Join-Path $runRoot 'opening.ass'
+    $openingSource = Join-Path $runRoot 'opening.mkv'
+    $openingEvents = @'
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 320
+PlayResY: 180
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:00.01,Default,,0,0,0,,
+Dialogue: 0,0:00:00.00,0:00:00.01,Default,,0,0,0,,Opening
+Dialogue: 0,0:00:00.00,0:00:00.01,Default,,0,0,0,,
+Dialogue: 0,0:00:00.48,0:00:04.08,Default,,0,0,0,,First caption
+Dialogue: 1,0:00:00.48,0:00:01.24,Default,,0,0,0,,Simultaneous caption
+Dialogue: 0,0:00:02.50,0:00:07.00,Default,,0,0,0,,Crosses trim end
+'@
+    [IO.File]::WriteAllText($openingAss, $openingEvents, [Text.UTF8Encoding]::new($false))
+    & $ffmpeg -hide_banner -loglevel error `
+        -f lavfi -i 'testsrc2=size=320x180:rate=24:duration=8' `
+        -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=8' `
+        -i $openingAss -map 0:v -map 1:a -map 2:s -map 2:s -c:v libx264 -bf 0 -c:a libopus `
+        -c:s copy -bsf:s 'setts=duration=if(eq(PTS\,0)\,0\,DURATION)' `
+        -attach $openingAss -metadata:s:t mimetype=application/octet-stream -avoid_negative_ts disabled $openingSource
+    Assert-Condition ($LASTEXITCODE -eq 0) 'Unable to generate the opening subtitle fixture'
+    $openingOutput = Join-Path $runRoot 'rust-opening.mkv'
+    $openingTrim = Join-Path $runRoot 'rust-opening-trim.mkv'
+    Invoke-RustConversion 'animation' 'x265' $openingSource $openingOutput
+    Invoke-RustConversion 'trim' 'x265' $openingSource $openingTrim @('0', '2')
+    foreach ($track in 's:0', 's:1') {
+        $cueArgs = @('-v', 'error', '-select_streams', $track, '-show_packets', '-show_entries', 'packet=pts,duration', '-of', 'csv=p=0')
+        $cues = & $ffprobe @cueArgs $openingOutput
+        Assert-Equal ($cues -join '|') '0,1|0,1|0,1|480,3600|480,760|2500,4500' "Opening and simultaneous cues on $track"
+        $trimmedCues = & $ffprobe @cueArgs $openingTrim
+        Assert-Equal ($trimmedCues -join '|') '0,1|0,1|0,1|480,2520|480,760|2500,500' "Cues bounded by the trim end on $track"
+    }
+
     $attachmentOutput = Join-Path $runRoot 'rust-attachment.mkv'
     Invoke-RustConversion 'tv' 'x265' $attachmentSource $attachmentOutput
     $attachmentProbe = Get-Probe $attachmentOutput
